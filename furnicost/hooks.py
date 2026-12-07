@@ -266,3 +266,16 @@ fixtures = [
         "filters": [["module", "=", "Furnicost"]]
     }
 ]
+
+# Keep generated commission drafts reserved; recognize payment only on submission.
+doc_events = {
+    doctype: {
+        "validate": "furnicost.furnicost.doctype.project_commission.project_commission.validate_disbursement_document",
+        "before_submit": "furnicost.furnicost.doctype.project_commission.project_commission.validate_disbursement_document",
+        "on_submit": "furnicost.furnicost.doctype.project_commission.project_commission.sync_disbursement_document",
+        "on_cancel": "furnicost.furnicost.doctype.project_commission.project_commission.sync_disbursement_document",
+        "on_trash": "furnicost.furnicost.doctype.project_commission.project_commission.sync_disbursement_document",
+        "after_rename": "furnicost.furnicost.doctype.project_commission.project_commission.rename_disbursement_document",
+    }
+    for doctype in ("Employee Incentive", "Petty Expense")
+}

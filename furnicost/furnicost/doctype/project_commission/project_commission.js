@@ -1,5 +1,14 @@
 frappe.ui.form.on("Project Commission", {
 	setup(frm) {
+		frm.fields_dict.disbursements.grid.get_field("reference_document").formatter =
+			(value, df, options, row) => {
+				const doctype = row?.reference_doctype;
+				if (row?.reference_document && ["Employee Incentive", "Petty Expense"].includes(doctype)) {
+					const link = { ...df, formatter: undefined, fieldtype: "Link", options: doctype };
+					return frappe.format(row.reference_document, link, options, row);
+				}
+				return value || "";
+			};
 		frm.set_query("project", () => ({
 			filters: frm.doc.company ? { company: frm.doc.company } : {},
 		}));
@@ -31,6 +40,9 @@ frappe.ui.form.on("Project Commission", {
 	refresh(frm) {
 		register_recipient_link_titles(frm);
 		if (frm.doc.docstatus !== 1) return;
+		if (frm.perm[0]?.write) {
+			frm.add_custom_button(__("Gán người nhận"), () => open_recipient_dialog(frm));
+		}
 		frm.add_custom_button(
 			__("Employee Incentive"),
 			() => open_creation_dialog(frm, "Employee Incentive"),
@@ -254,13 +266,18 @@ function update_commission_totals(frm) {
 	frm.set_value("total_outstanding", total_commission - total_paid);
 }
 
-function open_creation_dialog(frm, target_doctype) {
+async function open_creation_dialog(frm, target_doctype) {
+	const { message: available = {} } = await frappe.call({
+		method: "furnicost.furnicost.doctype.project_commission.project_commission.get_available_allocations",
+		args: { project_commission: frm.doc.name },
+		freeze: true,
+	});
 	const is_employee_incentive = target_doctype === "Employee Incentive";
 	const allowed_types = is_employee_incentive
 		? ["Employee"]
 		: ["Customer", "Supplier", "Sales Partner"];
 	const candidates = (frm.doc.participants || [])
-		.filter((row) => allowed_types.includes(row.recipient_type) && flt(row.outstanding_amount) > 0)
+		.filter((row) => allowed_types.includes(row.recipient_type) && flt(available[row.name]) > 0)
 		.map((row) => ({
 			participant_name: row.name,
 			commission_role: row.commission_role,
@@ -270,11 +287,12 @@ function open_creation_dialog(frm, target_doctype) {
 			commission_amount: row.commission_amount,
 			paid_amount: row.paid_amount,
 			outstanding_amount: row.outstanding_amount,
-			creation_amount: row.outstanding_amount,
+			available_amount: available[row.name],
+			creation_amount: available[row.name],
 		}));
 
 	if (!candidates.length) {
-		frappe.msgprint(__("There are no eligible recipients with an outstanding commission amount."));
+		frappe.msgprint(__("There are no eligible recipients with commission available to allocate."));
 		return;
 	}
 
@@ -297,7 +315,7 @@ function open_creation_dialog(frm, target_doctype) {
 					{ fieldname: "recipient_type", fieldtype: "Data", label: __("Recipient Type"), in_list_view: 1, read_only: 1 },
 					{ fieldname: "recipient", fieldtype: "Data", label: __("Recipient"), in_list_view: 1, read_only: 1 },
 					{ fieldname: "recipient_name", fieldtype: "Data", label: __("Recipient Name"), in_list_view: 1, read_only: 1 },
-					{ fieldname: "outstanding_amount", fieldtype: "Currency", label: __("Outstanding Amount"), in_list_view: 1, read_only: 1 },
+					{ fieldname: "available_amount", fieldtype: "Currency", label: __("Available to Allocate"), in_list_view: 1, read_only: 1 },
 					{ fieldname: "creation_amount", fieldtype: "Currency", label: __("Amount This Time"), in_list_view: 1, reqd: 1 },
 				],
 			},
@@ -346,4 +364,49 @@ function open_creation_dialog(frm, target_doctype) {
 		},
 	});
 	dialog.show();
+}
+
+function open_recipient_dialog(frm) {
+	if (frm.is_dirty()) {
+		frappe.msgprint(__("Lưu các thay đổi trên Project Commission trước khi gán người nhận."));
+		return;
+	}
+	const rows = (frm.doc.participants || []).filter(row =>
+		!flt(row.paid_amount) && !row.employee_incentive && !row.petty_expense &&
+		!(frm.doc.disbursements || []).some(entry => entry.participant === row.name && entry.reference_document)
+	);
+	if (!rows.length) {
+		frappe.msgprint(__("Không có dòng đủ điều kiện để gán người nhận."));
+		return;
+	}
+	const dialog = new frappe.ui.Dialog({
+		title: __("Gán người nhận"),
+		fields: [
+			{ fieldname: "participant", fieldtype: "Select", label: __("Dòng hoa hồng"), reqd: 1,
+				options: rows.map(row => ({
+					value: row.name,
+					label: row.idx + ". " + row.commission_role + " · " + (row.recipient_name || row.recipient || __("Chờ chỉ định")),
+				})),
+				onchange() {
+					const row = rows.find(item => item.name === dialog.get_value("participant"));
+					dialog.set_value("recipient_type", row?.recipient_type || "");
+					dialog.set_value("recipient", "");
+				},
+			},
+			{ fieldname: "recipient_type", fieldtype: "Data", label: __("Loại người nhận"), read_only: 1 },
+			{ fieldname: "recipient", fieldtype: "Dynamic Link", options: "recipient_type", label: __("Người nhận"), reqd: 1 },
+		],
+		primary_action_label: __("Lưu"),
+		async primary_action(values) {
+			await frappe.call({
+				method: "furnicost.furnicost.doctype.project_commission.project_commission.assign_recipient",
+				args: { project_commission: frm.doc.name, participant_name: values.participant, recipient: values.recipient },
+				freeze: true,
+			});
+			dialog.hide();
+			await frm.reload_doc();
+		},
+	});
+	dialog.show();
+	dialog.set_value("participant", rows[0].name);
 }

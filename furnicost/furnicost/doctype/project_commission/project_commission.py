@@ -1,10 +1,36 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, flt, getdate, nowdate
+from frappe.utils import cint, escape_html, flt, getdate, nowdate
 
 
 class ProjectCommission(Document):
+	def get(self, key, filters=None, limit=None, default=None):
+		# Dashboard internal_links cannot filter a Dynamic Link by its DocType.
+		# Expose two read-only virtual tables rather than mixing reference names.
+		dashboard_types = {
+			"commission_employee_incentives": ("Employee Incentive", "employee_incentive"),
+			"commission_petty_expenses": ("Petty Expense", "petty_expense"),
+		}
+		if isinstance(key, str) and key in dashboard_types:
+			doctype, fieldname = dashboard_types[key]
+			names = {
+				row.reference_document for row in self.get("disbursements") or []
+				if row.reference_doctype == doctype and row.reference_document
+			}
+			# Include legacy direct links, without losing older allocations in history.
+			names.update(
+				row.get(fieldname) for row in self.get("participants") or [] if row.get(fieldname)
+			)
+			if not names or not frappe.has_permission(doctype, "read"):
+				return []
+			visible_names = frappe.get_list(doctype,
+				filters={"name": ["in", sorted(names)], "docstatus": ["!=", 2]},
+				pluck="name", limit_page_length=0)
+			rows = [frappe._dict(name=name) for name in visible_names]
+			return rows[:limit] if limit else rows
+		return super().get(key, filters=filters, limit=limit, default=default)
+
 	def before_validate(self):
 		if not self.contract_value_source:
 			self.contract_value_source = "Sales Order"
@@ -558,8 +584,6 @@ def create_employee_incentives(project_commission, participant_allocations):
 			incentive.cost_center = cost_center
 		incentive.insert()
 		participant.employee_incentive = incentive.name
-		participant.paid_amount = flt(participant.paid_amount) + amount
-		participant.outstanding_amount = flt(participant.commission_amount) - flt(participant.paid_amount)
 		_append_disbursement(source, participant, incentive.doctype, incentive.name, amount)
 		created.append(incentive.name)
 
@@ -613,8 +637,6 @@ def create_petty_expenses(project_commission, participant_allocations):
 			expense.custom_project = source.project
 		expense.insert()
 		participant.petty_expense = expense.name
-		participant.paid_amount = flt(participant.paid_amount) + amount
-		participant.outstanding_amount = flt(participant.commission_amount) - flt(participant.paid_amount)
 		_append_disbursement(source, participant, expense.doctype, expense.name, amount)
 		created.append(expense.name)
 
@@ -645,6 +667,7 @@ def _get_creation_context(project_commission, participant_allocations, allowed_t
 			frappe.throw(_("Each selected recipient must appear exactly once."))
 		allocation_by_participant[participant_name] = flt(allocation.get("amount"))
 
+	available = _available_allocations(source)
 	allocations = []
 	for row in source.participants:
 		if row.name not in allocation_by_participant:
@@ -658,7 +681,7 @@ def _get_creation_context(project_commission, participant_allocations, allowed_t
 		if flt(row.commission_amount) <= 0:
 			frappe.throw(_("Row {0}: Commission Amount must be greater than zero.").format(row.idx))
 		amount = allocation_by_participant[row.name]
-		outstanding_amount = flt(row.commission_amount) - flt(row.paid_amount)
+		outstanding_amount = available[row.name]
 		if amount <= 0:
 			frappe.throw(_("Row {0}: Amount This Time must be greater than zero.").format(row.idx))
 		if amount > outstanding_amount:
@@ -681,6 +704,7 @@ def _append_disbursement(source, participant, reference_doctype, reference_docum
 		"reference_doctype": reference_doctype,
 		"reference_document": reference_document,
 		"amount": amount,
+		"accounted_amount": 0,
 		"posting_date": nowdate(),
 	})
 
@@ -701,3 +725,219 @@ def _get_recipient_name(recipient_type, recipient):
 		"Supplier": "supplier_name",
 	}
 	return frappe.db.get_value(recipient_type, recipient, name_fields.get(recipient_type, "name"))
+
+
+_TRACKED_DOCTYPES = {"Employee Incentive": "employee_incentive", "Petty Expense": "petty_expense"}
+
+
+def _available_allocations(source):
+	reserved = {}
+	for row in source.get("disbursements", []):
+		if row.reference_doctype in _TRACKED_DOCTYPES and row.reference_document:
+			status = frappe.db.get_value(row.reference_doctype, row.reference_document, "docstatus")
+			if status == 0:
+				reserved[row.participant] = reserved.get(row.participant, 0) + flt(row.amount)
+	return {
+		row.name: max(0, flt(row.commission_amount) - flt(row.paid_amount) - reserved.get(row.name, 0))
+		for row in source.participants
+	}
+
+
+@frappe.whitelist()
+def get_available_allocations(project_commission):
+	source = frappe.get_doc("Project Commission", project_commission)
+	source.check_permission("read")
+	return _available_allocations(source)
+
+
+def _linked_commissions(doc):
+	return sorted(set(frappe.get_all(
+		"Project Commission Disbursement",
+		filters={"reference_doctype": doc.doctype, "reference_document": doc.name,
+			"parenttype": "Project Commission"}, pluck="parent",
+	)))
+
+
+def validate_disbursement_document(doc, method=None):
+	"""A generated allocation cannot silently become a different payment."""
+	for name in _linked_commissions(doc):
+		frappe.db.sql("select name from `tabProject Commission` where name = %s for update", name)
+		source = frappe.get_doc("Project Commission", name)
+		if source.docstatus != 1:
+			frappe.throw(_("The source Project Commission must remain submitted."))
+		participants = {row.name: row for row in source.participants}
+		for row in source.disbursements:
+			if (row.reference_doctype, row.reference_document) != (doc.doctype, doc.name):
+				continue
+			participant = participants.get(row.participant)
+			amount = doc.get("incentive_amount" if doc.doctype == "Employee Incentive" else "amount")
+			recipient = doc.get("employee" if doc.doctype == "Employee Incentive" else "supplier")
+			if not participant or flt(amount, 6) != flt(row.amount, 6) or recipient != participant.recipient or doc.company != source.company:
+				frappe.throw(_("This document is allocated by Project Commission {0}. Keep its amount, recipient and company unchanged; delete the draft and create a new allocation instead.").format(name))
+			if method == "before_submit":
+				other_reserved = sum(flt(other.amount) for other in source.disbursements
+					if other.participant == participant.name and other.name != row.name
+					and other.reference_doctype in _TRACKED_DOCTYPES and other.reference_document
+					and frappe.db.get_value(other.reference_doctype, other.reference_document, "docstatus") == 0)
+				if flt(participant.paid_amount) - flt(row.accounted_amount) + flt(row.amount) + other_reserved > flt(participant.commission_amount) + 0.000001:
+					frappe.throw(_("This allocation exceeds the remaining commission amount."))
+
+
+def sync_disbursement_document(doc, method=None):
+	names = set(_linked_commissions(doc))
+	fieldname = _TRACKED_DOCTYPES[doc.doctype]
+	remove_reference = method in ("on_cancel", "on_trash")
+	if remove_reference:
+		names.update(frappe.get_all("Project Commission Participant", filters={
+			fieldname: doc.name, "parenttype": "Project Commission",
+		}, pluck="parent"))
+	for name in sorted(names):
+		frappe.db.sql("select name from `tabProject Commission` where name = %s for update", name)
+		source = frappe.get_doc("Project Commission", name)
+		if remove_reference:
+			for participant in source.participants:
+				if participant.get(fieldname) == doc.name:
+					participant.set(fieldname, None)
+		_reconcile_disbursements(source, deleting=(doc.doctype, doc.name) if method == "on_trash" else None)
+
+
+def _reconcile_disbursements(source, deleting=None):
+	"""Apply only tracked deltas; unrelated manually entered paid amounts survive."""
+	participants = {row.name: row for row in source.participants}
+	for row in source.get("disbursements", []):
+		if row.reference_doctype not in _TRACKED_DOCTYPES or not row.reference_document:
+			continue
+		reference = (row.reference_doctype, row.reference_document)
+		status = None if reference == deleting else frappe.db.get_value(*reference, "docstatus")
+		new_paid = flt(row.amount) if status == 1 else 0
+		participant = participants.get(row.participant)
+		if not participant:
+			frappe.throw(_("Commission disbursement has no matching participant: {0}").format(row.name))
+		participant.paid_amount = flt(participant.paid_amount) + new_paid - flt(row.accounted_amount)
+		if participant.paid_amount < -0.000001:
+			frappe.throw(_("Paid Amount conflicts with tracked disbursements in {0}; reconcile the manual amount first.").format(source.name))
+		participant.paid_amount = max(0, participant.paid_amount)
+		row.accounted_amount = new_paid
+		updates = {"accounted_amount": new_paid}
+		if status is None or status == 2:
+			updates.update({"reference_document": None, "reference_doctype": None,
+				"closed_reference": "{0}: {1}".format(*reference)})
+			link_field = _TRACKED_DOCTYPES[reference[0]]
+			if participant.get(link_field) == reference[1]:
+				participant.set(link_field, None)
+		for key, value in updates.items():
+			row.set(key, value)
+		frappe.db.set_value(row.doctype, row.name, updates, update_modified=False)
+	for participant in source.participants:
+		participant.outstanding_amount = flt(participant.commission_amount) - flt(participant.paid_amount)
+		frappe.db.set_value(participant.doctype, participant.name, {
+			"paid_amount": participant.paid_amount, "outstanding_amount": participant.outstanding_amount,
+			"employee_incentive": participant.employee_incentive, "petty_expense": participant.petty_expense,
+		}, update_modified=False)
+	source.total_paid = sum(flt(row.paid_amount) for row in source.participants)
+	source.total_outstanding = flt(source.total_commission) - source.total_paid
+	if source.docstatus == 1:
+		source.status = "Approved" if source.total_paid <= 0 else ("Partly Paid" if source.total_outstanding > 0 else "Paid")
+	frappe.db.set_value(source.doctype, source.name, {
+		"total_paid": source.total_paid, "total_outstanding": source.total_outstanding, "status": source.status,
+	})
+	frappe.clear_document_cache(source.doctype, source.name)
+
+
+@frappe.whitelist(methods=["POST"])
+def assign_recipient(project_commission: str, participant_name: str, recipient: str):
+	"""Assign an unpaid submitted participant without reopening the commission."""
+	frappe.db.sql(
+		"select name from `tabProject Commission` where name = %s for update", project_commission
+	)
+	source = frappe.get_doc("Project Commission", project_commission)
+	source.check_permission("write")
+	if source.docstatus != 1:
+		frappe.throw(_("Only a submitted Project Commission can use this action."))
+	participant = next((row for row in source.participants if row.name == participant_name), None)
+	if not participant:
+		frappe.throw(_("The selected participant does not belong to this Project Commission."))
+	if participant.recipient_type not in {"Employee", "Customer", "Supplier", "Sales Partner"}:
+		frappe.throw(_("Unsupported recipient type."))
+	if not isinstance(recipient, str) or not recipient.strip():
+		frappe.throw(_("Recipient is required."))
+	target = frappe.get_doc(participant.recipient_type, recipient)
+	target.check_permission("read")
+	if target.meta.has_field("company") and target.get("company") and target.company != source.company:
+		frappe.throw(_("Recipient does not belong to the Project Commission company."))
+	if participant.recipient == target.name:
+		return {"participant_name": participant.name, "recipient": target.name, "changed": False}
+	if flt(participant.paid_amount) != 0:
+		frappe.throw(_("A participant with a paid amount cannot change recipient."))
+	references = {
+		(row.reference_doctype, row.reference_document)
+		for row in source.get("disbursements", [])
+		if row.participant == participant.name and row.reference_doctype in _TRACKED_DOCTYPES
+		and row.reference_document
+	}
+	for doctype, fieldname in _TRACKED_DOCTYPES.items():
+		if participant.get(fieldname):
+			references.add((doctype, participant.get(fieldname)))
+	for doctype, name in references:
+		if frappe.db.get_value(doctype, name, "docstatus") in (0, 1):
+			frappe.throw(_("Cancel or delete the active disbursement before changing its recipient."))
+
+	previous_recipient = participant.recipient
+	participant.recipient = target.name
+	participant.recipient_name = _get_recipient_name(participant.recipient_type, target.name)
+	participant.base_amount = source.commission_base_amount
+	participant.commission_amount = source._get_commission_amount(
+		participant.base_amount, participant.applied_rate,
+		participant.minimum_commission_amount, participant.maximum_commission_amount,
+	)
+	participant.outstanding_amount = participant.commission_amount
+	frappe.db.set_value(participant.doctype, participant.name, {
+		"recipient": participant.recipient, "recipient_name": participant.recipient_name,
+		"base_amount": participant.base_amount, "commission_amount": participant.commission_amount,
+		"outstanding_amount": participant.outstanding_amount,
+	}, update_modified=False)
+	total_commission = sum(flt(row.commission_amount) for row in source.participants)
+	total_paid = sum(flt(row.paid_amount) for row in source.participants)
+	total_outstanding = total_commission - total_paid
+	status = "Approved" if total_paid <= 0 else ("Partly Paid" if total_outstanding > 0 else "Paid")
+	frappe.db.set_value(source.doctype, source.name, {
+		"total_commission": total_commission, "total_paid": total_paid,
+		"total_outstanding": total_outstanding, "status": status,
+		"total_incentive": sum(flt(row.commission_amount) for row in source.participants if row.recipient_type == "Employee"),
+	})
+	source.add_comment("Info", _("Recipient changed for row {0} ({1}): {2} → {3}").format(
+		participant.idx, escape_html(participant.recipient_type),
+		escape_html(previous_recipient or _("Unassigned")), escape_html(target.name),
+	))
+	frappe.clear_document_cache(source.doctype, source.name)
+	return {"participant_name": participant.name, "recipient": target.name, "changed": True}
+
+
+
+def rename_disbursement_document(doc, method, old, new, merge=False):
+	"""Data references must follow renames without becoming cascade links."""
+	fieldname = _TRACKED_DOCTYPES.get(doc.doctype)
+	if not fieldname:
+		return
+	parents = set(frappe.get_all("Project Commission Disbursement", filters={
+		"reference_doctype": doc.doctype, "reference_document": ["in", [old, new]],
+		"parenttype": "Project Commission",
+	}, pluck="parent"))
+	parents.update(frappe.get_all("Project Commission Participant", filters={
+		fieldname: ["in", [old, new]], "parenttype": "Project Commission",
+	}, pluck="parent"))
+	if merge and parents:
+		frappe.throw(_("Cannot merge documents referenced by Project Commission. Cancel or delete their allocations first."))
+	for name in sorted(parents):
+		frappe.db.sql("select name from `tabProject Commission` where name = %s for update", name)
+		for child in frappe.get_all("Project Commission Disbursement", filters={
+			"parent": name, "parenttype": "Project Commission",
+			"reference_doctype": doc.doctype, "reference_document": old,
+		}, pluck="name"):
+			frappe.db.set_value("Project Commission Disbursement", child, "reference_document", new, update_modified=False)
+		for child in frappe.get_all("Project Commission Participant", filters={
+			"parent": name, "parenttype": "Project Commission", fieldname: old,
+		}, pluck="name"):
+			frappe.db.set_value("Project Commission Participant", child, fieldname, new, update_modified=False)
+		frappe.db.set_value("Project Commission", name, "modified", frappe.utils.now())
+		frappe.clear_document_cache("Project Commission", name)

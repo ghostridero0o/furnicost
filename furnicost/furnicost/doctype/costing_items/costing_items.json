@@ -95,7 +95,7 @@
    "columns": 1,
    "fieldname": "qty",
    "fieldtype": "Float",
-   "in_list_view": 1,
+   "in_list_view": 0,
    "label": "Quantity"
   },
   {
