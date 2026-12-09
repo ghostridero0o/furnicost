@@ -597,8 +597,13 @@ def create_petty_expenses(project_commission, participant_allocations):
 	source, allocations = _get_creation_context(
 		project_commission,
 		participant_allocations,
-		{"Customer", "Supplier", "Sales Partner"},
+		{"Customer", "Supplier", "Sales Partner", "Employee"},
 	)
+	for allocation in allocations:
+		participant = allocation["participant"]
+		if participant.recipient_type == "Employee" and not _is_company_employee(source, participant):
+			frappe.throw(_("Row {0}: Employee must belong to the Project Commission company.").format(participant.idx))
+
 	policy = frappe.get_doc("Commission Policy", source.policy)
 	expense_account = policy.petty_expense_account
 	cost_center = _get_cost_center(source, policy.petty_expense_cost_center)
@@ -623,8 +628,9 @@ def create_petty_expenses(project_commission, participant_allocations):
 		expense = frappe.new_doc("Petty Expense")
 		expense.expense_account = expense_account
 		expense.cost_center = cost_center
-		expense.supplier = participant.recipient
-		expense.supplier_name = recipient_name
+		if participant.recipient_type != "Employee":
+			expense.supplier = participant.recipient
+			expense.supplier_name = recipient_name
 		expense.date = source.posting_date
 		expense.mode_of_payment = mode_of_payment
 		expense.payment_account = payment_account
@@ -744,10 +750,21 @@ def _available_allocations(source):
 
 
 @frappe.whitelist()
-def get_available_allocations(project_commission):
+def get_available_allocations(project_commission, target_doctype=None):
 	source = frappe.get_doc("Project Commission", project_commission)
 	source.check_permission("read")
-	return _available_allocations(source)
+	available = _available_allocations(source)
+	if target_doctype == "Petty Expense":
+		for row in source.participants:
+			if available[row.name] and row.recipient_type == "Employee" and not _is_company_employee(source, row):
+				available[row.name] = 0
+	return available
+
+
+def _is_company_employee(source, participant):
+	return bool(participant.recipient and source.company) and (
+		frappe.db.get_value("Employee", participant.recipient, "company") == source.company
+	)
 
 
 def _linked_commissions(doc):
@@ -772,7 +789,11 @@ def validate_disbursement_document(doc, method=None):
 			participant = participants.get(row.participant)
 			amount = doc.get("incentive_amount" if doc.doctype == "Employee Incentive" else "amount")
 			recipient = doc.get("employee" if doc.doctype == "Employee Incentive" else "supplier")
-			if not participant or flt(amount, 6) != flt(row.amount, 6) or recipient != participant.recipient or doc.company != source.company:
+			recipient_matches = participant and recipient == participant.recipient
+			if participant and doc.doctype == "Petty Expense" and participant.recipient_type == "Employee":
+				# Accept older drafts carrying the employee ID in Supplier.
+				recipient_matches = recipient_matches or not (recipient or doc.get("supplier_name"))
+			if not recipient_matches or flt(amount, 6) != flt(row.amount, 6) or doc.company != source.company:
 				frappe.throw(_("This document is allocated by Project Commission {0}. Keep its amount, recipient and company unchanged; delete the draft and create a new allocation instead.").format(name))
 			if method == "before_submit":
 				other_reserved = sum(flt(other.amount) for other in source.disbursements

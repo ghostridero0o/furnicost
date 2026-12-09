@@ -269,13 +269,13 @@ function update_commission_totals(frm) {
 async function open_creation_dialog(frm, target_doctype) {
 	const { message: available = {} } = await frappe.call({
 		method: "furnicost.furnicost.doctype.project_commission.project_commission.get_available_allocations",
-		args: { project_commission: frm.doc.name },
+		args: { project_commission: frm.doc.name, target_doctype },
 		freeze: true,
 	});
 	const is_employee_incentive = target_doctype === "Employee Incentive";
 	const allowed_types = is_employee_incentive
 		? ["Employee"]
-		: ["Customer", "Supplier", "Sales Partner"];
+		: ["Customer", "Supplier", "Sales Partner", "Employee"];
 	const candidates = (frm.doc.participants || [])
 		.filter((row) => allowed_types.includes(row.recipient_type) && flt(available[row.name]) > 0)
 		.map((row) => ({
